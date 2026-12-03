@@ -81,6 +81,7 @@ public:
 
     bool DetachDebuggerEx(DWORD ProcessId)
     {
+        cancelPause(true);
         Detach();
         return true;
     }
@@ -198,13 +199,14 @@ public:
     bool RequestPause(TitanPausePolicy MaximumPolicy, TITANCBPAUSE PauseCallback)
     {
         if(MaximumPolicy < UE_PAUSE_POLICY_NONINVASIVE || MaximumPolicy > UE_PAUSE_POLICY_AGGRESSIVE ||
-           !PauseCallback || !mProcess || !mThread || !mMainProcess.hProcess)
+           !PauseCallback || !mProcess || !mMainProcess.hProcess)
         {
             SetLastError(ERROR_INVALID_PARAMETER);
             return false;
         }
 
         bool escalate = false;
+        ULONGLONG pauseGeneration = 0;
         {
             std::lock_guard<std::mutex> lock(mPauseMutex);
             if(mPauseCallback)
@@ -223,6 +225,8 @@ public:
                 }
                 mPauseCallback = PauseCallback;
                 mPauseRequestTime = GetTickCount64();
+                mPauseBreakpointAddress = 0;
+                pauseGeneration = ++mPauseGeneration;
             }
         }
         if(escalate)
@@ -231,8 +235,17 @@ public:
             return true;
         }
 
-        auto thread = mAttachedToProcess ? mMainProcess.hThread : mThread->hThread;
-        auto threadId = mAttachedToProcess ? mMainProcess.dwThreadId : mThread->dwThreadId;
+        auto currentThread = mThread;
+        auto thread = (mAttachedToProcess || !currentThread) ? mMainProcess.hThread : currentThread->hThread;
+        auto threadId = (mAttachedToProcess || !currentThread) ? mMainProcess.dwThreadId : currentThread->dwThreadId;
+        if(!thread)
+        {
+            if(MaximumPolicy == UE_PAUSE_POLICY_AGGRESSIVE && requestPauseBreakIn())
+                return true;
+            cancelPause();
+            SetLastError(ERROR_INVALID_HANDLE);
+            return false;
+        }
         auto previousSuspendCount = SuspendThread(thread);
         if(previousSuspendCount != 0)
         {
@@ -255,22 +268,30 @@ public:
 #endif
         if(armed)
         {
-            armed = mProcess->SetBreakpoint(cip, [this](const BreakpointInfo &)
+            armed = mProcess->SetBreakpoint(cip, [this, cip](const BreakpointInfo &)
             {
-                completePause();
+                completePause(cip);
             }, true);
         }
         if(armed)
+        {
+            recordPauseBreakpoint(pauseGeneration, cip);
             PostThreadMessageW(threadId, WM_NULL, 0, 0);
+        }
         auto resumed = ResumeThread(thread) != (DWORD)-1;
         if(armed && resumed)
             return true;
         if(armed)
-            mProcess->DeleteBreakpoint(cip);
+            clearPauseBreakpoint(pauseGeneration, cip);
         if(MaximumPolicy == UE_PAUSE_POLICY_AGGRESSIVE && requestPauseBreakIn())
             return true;
         cancelPause();
         return false;
+    }
+
+    void CancelPause()
+    {
+        cancelPause(true, false);
     }
 
     void SetEngineVariable(DWORD VariableId, bool VariableSet)
@@ -1146,30 +1167,72 @@ private: //functions
         return false;
     }
 
-    void completePause()
+    void recordPauseBreakpoint(ULONGLONG generation, ULONG_PTR address)
+    {
+        bool orphaned = false;
+        {
+            std::lock_guard<std::mutex> lock(mPauseMutex);
+            if(mPauseCallback && mPauseGeneration == generation)
+                mPauseBreakpointAddress = address;
+            else
+                orphaned = true;
+        }
+        if(orphaned && mProcess && address)
+            mProcess->DeleteBreakpoint(address);
+    }
+
+    void clearPauseBreakpoint(ULONGLONG generation, ULONG_PTR address)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mPauseMutex);
+            if(mPauseGeneration == generation && mPauseBreakpointAddress == address)
+                mPauseBreakpointAddress = 0;
+        }
+        if(mProcess && address)
+            mProcess->DeleteBreakpoint(address);
+    }
+
+    void completePause(ULONG_PTR hitBreakpointAddress = 0)
     {
         TITANCBPAUSE callback = nullptr;
+        ULONG_PTR bpAddress = 0;
         {
             std::lock_guard<std::mutex> lock(mPauseMutex);
             callback = mPauseCallback;
+            bpAddress = mPauseBreakpointAddress;
             mPauseCallback = nullptr;
             mPauseRequestTime = 0;
+            mPauseBreakpointAddress = 0;
+            mPauseGeneration++;
             mPauseBreakInExpected = false;
             mPauseBreakInStart = 0;
             mPauseBreakInThreadId = 0;
         }
+        if(bpAddress && bpAddress != hitBreakpointAddress && mProcess)
+            mProcess->DeleteBreakpoint(bpAddress);
         if(callback)
             callback();
     }
 
-    void cancelPause()
+    void cancelPause(bool deleteBreakpoint = false, bool resetBreakIn = true)
     {
-        std::lock_guard<std::mutex> lock(mPauseMutex);
-        mPauseCallback = nullptr;
-        mPauseRequestTime = 0;
-        mPauseBreakInExpected = false;
-        mPauseBreakInStart = 0;
-        mPauseBreakInThreadId = 0;
+        ULONG_PTR bpAddress = 0;
+        {
+            std::lock_guard<std::mutex> lock(mPauseMutex);
+            bpAddress = mPauseBreakpointAddress;
+            mPauseCallback = nullptr;
+            mPauseRequestTime = 0;
+            mPauseBreakpointAddress = 0;
+            mPauseGeneration++;
+            if(resetBreakIn)
+            {
+                mPauseBreakInExpected = false;
+                mPauseBreakInStart = 0;
+                mPauseBreakInThreadId = 0;
+            }
+        }
+        if(deleteBreakpoint && bpAddress && mProcess)
+            mProcess->DeleteBreakpoint(bpAddress);
     }
 
     inline Registers::R registerFromDword(DWORD IndexOfRegister)
@@ -1552,6 +1615,8 @@ private: //variables
     std::mutex mPauseMutex;
     TITANCBPAUSE mPauseCallback = nullptr;
     ULONGLONG mPauseRequestTime = 0;
+    ULONG_PTR mPauseBreakpointAddress = 0;
+    ULONGLONG mPauseGeneration = 0;
     bool mPauseBreakInExpected = false;
     ULONG_PTR mPauseBreakInStart = 0;
     DWORD mPauseBreakInThreadId = 0;

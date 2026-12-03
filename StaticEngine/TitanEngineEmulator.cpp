@@ -249,6 +249,7 @@ __declspec(dllexport) bool TITCALL RequestPause(TitanPausePolicy MaximumPolicy, 
         SetLastError(ERROR_NOT_SUPPORTED);
     return false;
 }
+__declspec(dllexport) void TITCALL CancelPause() {}
 __declspec(dllexport) HANDLE TITCALL TitanCreateRemoteThread(HANDLE hProcess, LPTHREAD_START_ROUTINE start, LPVOID argument, DWORD creationFlags, LPDWORD threadId) { return CreateRemoteThread(hProcess, nullptr, 0, start, argument, creationFlags, threadId); }
 __declspec(dllexport) DWORD TITCALL TitanSuspendThread(HANDLE hThread) { return SuspendThread(hThread); }
 __declspec(dllexport) DWORD TITCALL TitanResumeThread(HANDLE hThread) { return ResumeThread(hThread); }
